@@ -1,164 +1,165 @@
 # DDPG e TD3: Q-learning com ações contínuas
 
 Autoria: José Gomes · 2026.2 · PPGI071 Aprendizado por Reforço (UFAL)\
-Referência: Fujimoto, van Hoof e Meger (2018); Lapan (2024), cap. 15; Sutton & Barto (2018), §§ 6.5, 6.7, 9.3, 11.3 e 13.7\
+Referências: Sutton & Barto, §§ 6.5, 9.2, 9.4 e 9.5; Lapan (2024), caps. 6, 8, 15 e 16; Eschmann, Albani e Loianno (2024); implementação do TD3 no RLtools 2.2.1
 
 [Versão em PDF](./material.pdf) · [scripts](./scripts/) · trilha C10 da [avaliação](../avaliacao/README.md)
 
-A ideia central desta aula: **o TD3 é o Q-learning levado a ações contínuas, e cada um dos seus três truques corrige um jeito de o $\max$ aproximado enganar o agente.**
+Neste material, apresentamos o TD3 como uma extensão do Q-learning para espaços de ação contínuos. No TD3, a maximização $\max_a$ do alvo do Q-learning é substituída por uma política parametrizada, o ator, e três modificações do algoritmo reduzem a propagação dos erros de estimação do crítico para a política.
 
 # Motivação
 
-O robô desta aula é um pêndulo invertido sobre duas rodas, do tamanho de um livro. A cada 5 ms ele lê os sensores e decide o PWM dos motores, um número real $A_t \in [-1, 1]$. Começa deitado sobre uma haste de apoio, a uns 30° da vertical, e precisa se levantar e ficar em pé por 5 s, enquanto o simulador sorteia massas, atritos, ruído de sensor e empurrões.
+Consideramos o problema de controle do robô de autoequilíbrio da Yahboom (STM32 Balance Car), um pêndulo invertido sobre duas rodas. A cada 5 ms, o controlador lê os sensores e define o ciclo de trabalho do PWM dos motores, $A_t \in [-1, 1]$. Em metade dos episódios, o estado inicial é o robô apoiado na haste, inclinado cerca de 30° em relação à vertical. O objetivo é atingir a posição vertical e mantê-la por 5 s, sob parâmetros físicos, ruído de sensor e perturbações sorteados pelo simulador.
 
-Com o que vimos até aqui, o caminho natural seria o Q-learning (Sutton & Barto, 2018, § 6.5):
+O método de controle visto anteriormente na disciplina é o Q-learning (Sutton & Barto, § 6.5):
 
 $$Q(S_t, A_t) \leftarrow Q(S_t, A_t) + \alpha \left[ R_{t+1} + \gamma \max_a Q(S_{t+1}, a) - Q(S_t, A_t) \right]$$
 
-O problema está no $\max_a$. Com um número finito de ações, ele é uma varredura. Com $a \in [-1, 1]$, é um problema de otimização a ser resolvido a cada passo de atualização, para cada estado. Discretizar o PWM em, digamos, 21 níveis resolve o $\max$, mas joga fora a suavidade que o motor pede: a recompensa deste ambiente pune trocas bruscas de PWM, e uma tabela de 21 níveis produz exatamente isso.
+Quando o conjunto de ações é finito, o termo $\max_a Q(S_{t+1}, a)$ é calculado por enumeração. Quando $a \in [-1, 1]$, ele exige a solução de um problema de otimização em cada atualização e para cada estado. Sutton & Barto (§ 9.4) registram que técnicas de controle para ações contínuas eram, naquela versão do livro, um tópico de pesquisa em andamento e sem solução estabelecida. A discretização do PWM em, por exemplo, 21 níveis torna o $\max$ calculável, mas introduz variações bruscas no comando, que a função de recompensa deste ambiente penaliza.
 
-O DDPG troca o $\max$ por uma rede, o ator, que aprende a apontar a ação que maximiza o crítico. O TD3 percebe que esse $\max$ aprendido herda, e piora, os vícios do $\max$ exato, e acrescenta três correções. É o algoritmo que treinou a política que hoje roda no microcontrolador do robô.
+O DDPG (Lapan, 2024, cap. 15) resolve a maximização com uma segunda rede, o ator, treinada para produzir a ação de maior valor segundo o crítico. O TD3 acrescenta três modificações a esse esquema. O RLtools implementa o TD3 (Eschmann et al., 2024, § 3), e foi com essa implementação que treinamos a política executada no microcontrolador do robô.
 
 # Onde isto se encaixa
 
 ## Classificação
 
-O método é **por aproximação**: tanto o valor quanto a política são redes neurais, porque o estado é contínuo (8 números reais) e não cabe em tabela.
+O método é **por aproximação**: o valor e a política são representados por redes neurais, pois o estado é contínuo (8 variáveis reais) e não admite representação tabular.
 
-É **model-free**: o agente nunca consulta $p(s', r \mid s, a)$. O simulador tem as equações do pêndulo, e o controlador LQR que usamos como linha de base é calculado a partir delas. O TD3 só vê transições.
+É **model-free**: o agente não utiliza $p(s', r \mid s, a)$. O simulador contém as equações do pêndulo, e o controlador LQR usado como linha de base é calculado a partir delas; o TD3 utiliza apenas transições amostradas.
 
-É **off-policy**: a política que gera os dados (o ator mais ruído gaussiano, e versões antigas dele, guardadas no *replay buffer*) é diferente da política-alvo (o ator atual, sem ruído). É o mesmo arranjo do Q-learning, e pelo mesmo motivo dispensa *importance sampling*: o alvo é um valor de ação, que já fixa a primeira ação.
+É **off-policy**: a política de comportamento (o ator acrescido de ruído gaussiano, além das versões anteriores do ator cujas transições permanecem no *replay buffer*) difere da política-alvo (o ator atual, sem ruído). Lapan (cap. 15) aponta essa propriedade como a principal vantagem do DDPG, pois ela permite reutilizar o *replay buffer* do DQN. Como no Q-learning, o alvo estima um valor de ação, no qual a primeira ação já está fixada, e por isso dispensa *importance sampling* (Sutton & Barto, § 5.5).
 
-É um método de **controle**: o objetivo é a política, e o crítico é um meio.
+É um método de **controle**: o objetivo é obter a política, e o crítico é empregado para estimar o gradiente dessa política.
 
-A tarefa é **episódica** (Sutton & Barto, 2018, § 3.4). O episódio termina quando o robô cai, e o simulador ainda corta o episódio em 1000 passos. O corte é um limite de tempo da simulação, e não faz parte da tarefa; a diferença aparece no alvo, na formalização.
+A tarefa é **episódica** (Sutton & Barto, § 3.3). O episódio termina quando o robô cai. O simulador também interrompe o episódio após 1000 passos; esse limite de tempo é uma restrição da simulação e não define um estado terminal da tarefa. Na formalização, mostramos como essa distinção entra no alvo.
 
 ## Genealogia
 
-O TD3 descende do Q-learning em três gerações. As regras de atualização, uma embaixo da outra, mostram o que muda em cada uma: só o **alvo** $U_t$ (a notação do § 9.3 do Sutton & Barto para o alvo de uma atualização por gradiente).
+O TD3 deriva do Q-learning por três etapas sucessivas. Escrevendo as regras de atualização em sequência, verificamos que apenas o **alvo** se altera. Denotamos esse alvo por $U_t$; Sutton & Barto o denotam por $V_t$ no § 9.2 e por $Q_t$ no § 9.4.
 
-| Método | Alvo $U_t$ | O que mudou |
+| Método | Alvo $U_t$ | Alteração |
 |---|---|---|
-| Q-learning (S&B § 6.5) | $R_{t+1} + \gamma \max_a Q(S_{t+1}, a)$ | tabela |
-| DQN (Lapan, cap. 6; S&B § 16.5) | $R_{t+1} + \gamma \max_a \hat q(S_{t+1}, a, \mathbf w^-)$ | rede, *replay buffer* e rede-alvo $\mathbf w^-$ |
-| DDPG (Lapan, cap. 15) | $R_{t+1} + \gamma\, \hat q(S_{t+1}, \pi_{\theta^-}(S_{t+1}), \mathbf w^-)$ | o $\max_a$ vira o ator $\pi_\theta$ |
-| TD3 (Fujimoto et al., 2018) | $R_{t+1} + \gamma \min_{i=1,2} \hat q(S_{t+1}, \tilde A_{t+1}, \mathbf w_i^-)$ | dois críticos e o mínimo; $\tilde A_{t+1}$ com ruído; ator atualizado com atraso |
+| Q-learning (S&B § 6.5) | $R_{t+1} + \gamma \max_a Q(S_{t+1}, a)$ | representação tabular |
+| DQN (Lapan, cap. 6) | $R_{t+1} + \gamma \max_a \hat q(S_{t+1}, a, \mathbf w^-)$ | rede neural, *replay buffer* e rede-alvo $\mathbf w^-$ |
+| DDPG (Lapan, cap. 15) | $R_{t+1} + \gamma\, \hat q(S_{t+1}, \pi_{\theta^-}(S_{t+1}), \mathbf w^-)$ | $\max_a$ substituído pelo ator $\pi_\theta$ |
+| TD3 (RLtools) | $R_{t+1} + \gamma \min_{i=1,2} \hat q(S_{t+1}, \tilde A_{t+1}, \mathbf w_i^-)$ | dois críticos e o mínimo; $\tilde A_{t+1}$ com ruído; atualização atrasada do ator |
 
-Nas quatro linhas, o crítico é atualizado por semigradiente (S&B § 9.3 e § 10.1):
+Nos quatro casos, o crítico é atualizado pela regra de gradiente para valores de ação de Sutton & Barto (§ 9.4):
 
 $$\mathbf w \leftarrow \mathbf w + \alpha \left[ U_t - \hat q(S_t, A_t, \mathbf w) \right] \nabla \hat q(S_t, A_t, \mathbf w)$$
 
-A forma é a mesma da linha de cima. O que o TD3 muda é de onde vem a ação no alvo e quantos críticos dão palpite.
+A forma da atualização é a mesma; o TD3 altera a origem da ação usada no alvo e o número de estimadores combinados nele.
 
 ## Tabela de símbolos
 
-As fontes usam letras diferentes, e duas delas colidem com as nossas. O Fujimoto chama de $\theta$ os pesos do **crítico** e de $\phi$ os do ator; aqui $\theta$ é sempre a política, como no Sutton & Barto. O Fujimoto também usa $d$ para duas coisas: o indicador de fim de episódio e o atraso do ator.
+Lapan e o RLtools usam outra nomenclatura. O texto e o código adotam a notação da primeira coluna.
 
-| Disciplina | Fujimoto et al. (2018) | Lapan (2024) | RLtools (`td3.h`) | O que é |
-|---|---|---|---|---|
-| $S_t, A_t, R_{t+1}, S_{t+1}$ | $s, a, r, s'$ | $s, a, r, s'$ | `observation`, `action`, `reward`, `next_observation` | transição |
-| $\pi_\theta(s)$ | $\pi_\phi(s)$ | $\mu(s)$ | ator | política determinística |
-| $\hat q(s, a, \mathbf w_i)$, $i = 1, 2$ | $Q_{\theta_i}(s, a)$ | $Q(s, a)$ | `critic_1`, `critic_2` | estimativa de $q_\pi(s, a)$ |
-| $\theta^-$, $\mathbf w_i^-$ | $\phi'$, $\theta_i'$ | redes-alvo | `actor_target`, `critic_target_*` | redes-alvo |
-| $U_t$ | $y$ | $Q_{ref}$ | `target_action_value` | alvo da atualização |
-| $\text{term}_{t+1}$ | $d$ | `done` | `terminated` | 1 se $S_{t+1}$ é terminal |
-| $\mathcal D$ | $\mathcal B$ | *replay buffer* | `REPLAY_BUFFER_CAP` | memória de transições |
-| $\alpha$ | (taxa do Adam) | `lr` | `OPTIMIZER_ALPHA` | passo |
-| $\gamma$ | $\gamma$ | $\gamma$ | `GAMMA` | desconto |
-| $\tau$ | $\tau$ | (`alpha` do *sync*) | `1 - POLYAK` | passo da média de Polyak |
-| $d$ | $d$ | (não há) | `ACTOR_TRAINING_INTERVAL` | atraso do ator |
-| $\sigma$ | $\sigma$ | $\epsilon$ (e processo OU) | `EXPLORATION_NOISE` | ruído de exploração |
-| $\tilde\sigma$, $c$ | $\tilde\sigma$, $c$ | (não há) | `TARGET_NEXT_ACTION_NOISE_STD`, `_CLIP` | suavização do alvo |
+| Disciplina | Lapan (2024) | RLtools (`rl/algorithms/td3/`) | Significado |
+|---|---|---|---|
+| $S_t, A_t, R_{t+1}, S_{t+1}$ | $s, a, r, s'$ | `observations_current`, `actions_current`, `rewards`, `observations_next` | transição |
+| $\pi_\theta(s)$ | $\mu(s)$ | `actor` | política determinística |
+| $\hat q(s, a, \mathbf w_i)$, $i = 1, 2$ | $Q(s, a)$; $Q_1, Q_2$ no SAC | `critics[0]`, `critics[1]` | estimativa de $q_\pi(s, a)$ |
+| $\theta^-$, $\mathbf w_i^-$ | rede-alvo (`tgt_act_net`, `tgt_crt_net`) | `actor_target`, `critics_target` | redes-alvo |
+| $U_t$ | `q_ref_v` | `target_action_value` | alvo da atualização |
+| $\text{term}_{t+1}$ | `dones_mask` | `terminated` | 1 se $S_{t+1}$ é terminal |
+| $\mathcal D$ | *replay buffer* | `REPLAY_BUFFER_CAP` | memória de transições |
+| $\alpha$ | `LEARNING_RATE` | `OPTIMIZER_ALPHA` | passo do Adam |
+| $\gamma$ | $\gamma$ | `GAMMA` | desconto |
+| $1 - \tau$ | `alpha` do `alpha_sync` | `ACTOR_POLYAK`, `CRITIC_POLYAK` | peso da rede-alvo na média de Polyak |
+| $d$ | (não há) | `ACTOR_TRAINING_INTERVAL` | período de atualização do ator |
+| $\sigma$ | $\epsilon$ (ou processo OU) | `EXPLORATION_NOISE` | desvio do ruído de exploração |
+| $\tilde\sigma$, $c$ | (não há) | `TARGET_NEXT_ACTION_NOISE_STD`, `_CLIP` | suavização do alvo |
 
 ## Hipóteses
 
-O método assume um MDP, e a observação do robô não é o estado. São 8 números: o ângulo estimado por um filtro de Kalman, o giroscópio, a velocidade e a posição dos encoders, e as quatro últimas ações. O estado verdadeiro (posição, velocidade, ângulo, velocidade angular) não aparece, e o simulador ainda sorteia por episódio um atraso de 0 ou 1 período entre a decisão e o PWM. O histórico de ações na observação existe para recuperar, em parte, a propriedade de Markov que esse atraso quebra.
+O método pressupõe um MDP, mas a observação do robô não é o estado. A observação tem 8 componentes: o ângulo estimado por um filtro de Kalman, a leitura do giroscópio, a velocidade e a posição medidas pelos encoders e as quatro ações anteriores. O estado da dinâmica (posição, velocidade, ângulo e velocidade angular) não é observado diretamente, e o simulador sorteia, por episódio, um atraso de 0 ou 1 período entre a decisão e a aplicação do PWM. O histórico de ações incluído na observação recupera parcialmente a propriedade de Markov perdida com esse atraso.
 
-O método assume estacionariedade, e cada episódio sorteia outra física (massa, atrito, ganho do motor, ângulo da haste). Para o agente, o ambiente é a mistura dessas físicas, que é estacionária.
+O método pressupõe estacionariedade. Cada episódio sorteia parâmetros físicos distintos (massa, atrito, ganho do motor, ângulo da haste), mas a mistura dessas dinâmicas, que é o ambiente visto pelo agente, é estacionária.
 
-O alvo usa $\gamma = 0{,}99 < 1$ mesmo numa tarefa episódica. A 200 decisões por segundo, isso dá um horizonte efetivo de uns 100 passos (meio segundo), o que mantém limitada a variância do alvo do crítico.
+O alvo usa $\gamma = 0{,}99 < 1$, embora a tarefa seja episódica. Com 200 decisões por segundo, isso corresponde a um horizonte efetivo de aproximadamente 100 passos, ou 0,5 s.
 
-A hipótese mais frágil é a da melhoria de política. O TD3 junta aproximação de funções, *bootstrapping* e aprendizado off-policy, os três ingredientes da **tríade mortal** (S&B § 11.3). Nada garante convergência, e os três truques reduzem o risco de divergência sem eliminá-lo.
+A hipótese mais restritiva é a de melhoria da política. Sutton & Barto observam que métodos com *bootstrapping* são menos confiáveis sob aproximação de funções do que métodos sem *bootstrapping* (§ 9.5), e que o Q-learning com aproximação pode divergir (notas bibliográficas do cap. 9). O TD3 reúne essas condições: é Q-learning com redes neurais, com *bootstrapping* e com aprendizado off-policy. Não há garantia de convergência, e as três modificações não alteram essa conclusão.
 
 # A ideia
 
-O crítico aprende quanto vale cada par estado-ação, como no Q-learning. O ator aprende, para cada estado, a ação que o crítico avalia melhor. Para isso ele sobe o gradiente do crítico em relação à ação. A cada passo, o par se alimenta de transições antigas, sorteadas da memória.
+O crítico estima o valor de cada par estado-ação, como no Q-learning. O ator é treinado para produzir, em cada estado, a ação de maior valor segundo o crítico, por ascensão do gradiente do crítico em relação à ação. Os dois são atualizados com minilotes de transições amostradas da memória $\mathcal D$.
 
-O ponto fraco é que o ator procura picos no crítico, e um crítico treinado por regressão tem picos falsos. Quando o ator encontra um, o alvo do crítico passa a usar esse valor inflado, o erro entra no *bootstrapping* e se propaga para os estados anteriores. É o viés de maximização do § 6.7 do Sutton & Barto, agora com uma rede fazendo o papel do $\max$.
+Como o ator maximiza o crítico, ele é atraído pelas regiões em que o crítico superestima o valor. Quando isso ocorre, o alvo do crítico passa a incorporar o valor superestimado, e o erro se propaga pelo *bootstrapping*. Lapan (cap. 8) descreve o mesmo fenômeno no DQN, em que o $\max$ da equação de Bellman leva à superestimação de $Q$. No DDPG, o papel do $\max$ é desempenhado pelo ator.
 
-O TD3 ataca o problema por três lados. Treina dois críticos e usa o mais pessimista no alvo. Atualiza o ator com menos frequência que os críticos, para que ele não persiga um crítico que ainda está errado. E calcula o alvo numa vizinhança da ação do ator, para que um pico estreito não valha mais que o terreno em volta dele.
+O TD3 introduz três modificações. Treina dois críticos e usa o menor dos dois valores no alvo. Atualiza o ator com frequência menor que a dos críticos. Calcula o alvo com ruído na ação do ator-alvo, o que torna o alvo uma média do crítico em uma vizinhança da ação.
 
 # Formalização
 
-## O crítico: o alvo do Q-learning sem o $\max$
+## Atualização do crítico
 
-Para uma política determinística $\pi_\theta$, a equação de Bellman do valor de ação perde a média sobre as ações:
+Para uma política determinística $\pi_\theta$, a equação de Bellman para o valor de ação dispensa a média sobre as ações:
 
 $$q_\pi(s, a) = \mathbb E\left[ R_{t+1} + \gamma\, q_\pi(S_{t+1}, \pi_\theta(S_{t+1})) \mid S_t = s, A_t = a \right]$$
 
-O crítico vira uma regressão para o alvo amostral dessa equação. Com uma transição $(S_t, A_t, R_{t+1}, S_{t+1}, \text{term}_{t+1})$ tirada de $\mathcal D$, o alvo do DDPG é
+O treinamento do crítico é uma regressão para a versão amostral dessa equação. Para uma transição $(S_t, A_t, R_{t+1}, S_{t+1}, \text{term}_{t+1})$ amostrada de $\mathcal D$, o alvo do DDPG é
 
 $$U_t = R_{t+1} + \gamma\, (1 - \text{term}_{t+1})\, \hat q(S_{t+1}, \pi_{\theta^-}(S_{t+1}), \mathbf w^-)$$
 
-e a perda é o erro quadrático médio $\frac{1}{N} \sum (U_t - \hat q(S_t, A_t, \mathbf w))^2$ num lote de $N$ transições.
+e a função de perda é o erro quadrático médio $\frac{1}{N} \sum (U_t - \hat q(S_t, A_t, \mathbf w))^2$ sobre um minilote de $N$ transições. Como o alvo depende de $\mathbf w^-$, a atualização resultante não é o gradiente de uma função de erro fixa, observação que Sutton & Barto (§ 9.2) fazem para todo alvo com *bootstrapping*.
 
-O fator $(1 - \text{term}_{t+1})$ zera o futuro quando o robô cai, porque o estado de queda é terminal e vale zero. No corte de 1000 passos, $\text{term}_{t+1} = 0$: o robô não caiu, o futuro continua existindo, e o alvo mantém o *bootstrap*. Tratar o corte como queda ensinaria ao crítico que ficar em pé no passo 999 vale zero.
+O fator $(1 - \text{term}_{t+1})$ anula o termo futuro quando o robô cai, pois o estado de queda é terminal e tem valor nulo. No limite de 1000 passos, $\text{term}_{t+1} = 0$, e o alvo mantém o *bootstrapping*. Se o truncamento fosse tratado como estado terminal, o alvo atribuiria valor nulo a estados em que o robô permanece em equilíbrio, o que introduziria um viés na estimativa do crítico.
 
-## O ator: subir o gradiente do crítico
+## Atualização da política
 
-O ator quer maximizar $J(\theta) = \mathbb E_{S \sim \mathcal D}\left[\hat q(S, \pi_\theta(S), \mathbf w_1)\right]$. Como $\pi_\theta$ é determinística e diferenciável, a regra da cadeia dá o gradiente sem amostrar ações:
+O ator maximiza $J(\theta) = \mathbb E_{S \sim \mathcal D}\left[\hat q(S, \pi_\theta(S), \mathbf w_1)\right]$. Como $\pi_\theta$ é determinística e diferenciável, a regra da cadeia fornece o gradiente sem amostragem de ações:
 
 $$\nabla_\theta J(\theta) \approx \frac{1}{N} \sum \nabla_a \hat q(S, a, \mathbf w_1) \Big|_{a = \pi_\theta(S)} \nabla_\theta \pi_\theta(S)$$
 
-Esse é o teorema do gradiente de política determinístico (Silver et al., 2014), o análogo do teorema do gradiente de política do § 13.2 do Sutton & Barto quando a política deixa de ser uma distribuição. O ator faz o papel do $\max_a$: em vez de procurar a melhor ação a cada passo, ele a aproxima com um passo de gradiente por atualização.
+Esse é o gradiente de política determinístico apresentado por Lapan (cap. 15) para o DDPG. O ator substitui o $\max_a$: em vez de resolver a maximização a cada passo, aproxima a ação de maior valor com um passo de gradiente por atualização. No RLtools, apenas o primeiro crítico entra nesse gradiente (`train_actor` usa `critics[0]`).
 
-Como $\pi_\theta$ é determinística, ela não explora sozinha. A política de comportamento soma ruído gaussiano e satura no intervalo do PWM:
+Uma política determinística não explora por si só. Na camada `td3_sampling` do RLtools, a política de comportamento soma ruído gaussiano à saída do ator e satura o resultado no intervalo do PWM:
 
 $$A_t = \text{clip}\left(\pi_\theta(S_t) + \varepsilon,\ -1,\ 1\right), \qquad \varepsilon \sim \mathcal N(0, \sigma^2)$$
 
-## Truque 1: Q duplo truncado
+## Q duplo truncado
 
-O § 6.7 do Sutton & Barto mostra que o máximo de estimativas sem viés é uma estimativa com viés para cima: $\mathbb E[\max_a Q(s, a)] \ge \max_a \mathbb E[Q(s, a)]$. O Double Q-learning corrige isso escolhendo a ação com uma estimativa e avaliando com outra.
+Lapan (cap. 8) mostra que o DQN superestima $Q$ e atribui a causa ao $\max$ da equação de Bellman: o máximo de estimativas ruidosas tende a exceder o máximo dos valores verdadeiros. O Double DQN corrige esse viés selecionando a ação com uma rede e avaliando-a com outra.
 
-No DDPG, o ator faz o $\max$, e o viés reaparece: Fujimoto et al. (2018, § 4.1) medem a superestimação no ator-crítico. No § 4.2 eles mostram que, como o ator muda devagar, duas estimativas treinadas no estilo Double Q ficam correlacionadas demais para se corrigirem. A solução do TD3 é mais conservadora: treinar dois críticos com o mesmo alvo e usar no alvo o menor dos dois.
+No DDPG, o ator realiza a maximização, e o mesmo viés pode ocorrer. O TD3 do RLtools treina dois críticos com o mesmo alvo e usa, no alvo, o menor dos dois valores:
 
 $$U_t = R_{t+1} + \gamma\, (1 - \text{term}_{t+1}) \min_{i=1,2} \hat q(S_{t+1}, \tilde A_{t+1}, \mathbf w_i^-)$$
 
-O mínimo pode subestimar, e essa troca é deliberada: uma ação subestimada é evitada pelo ator e para de receber atualização, enquanto uma superestimada atrai o ator e contamina os alvos dos estados anteriores. O script [`vies_maximizacao.py`](./scripts/vies_maximizacao.py) mede os três alvos num caso em que todas as ações valem zero:
+Lapan descreve o mesmo procedimento no SAC (cap. 16), sob o nome *clipped double-Q*, com a mesma finalidade: reduzir a superestimação de $Q$. Em contrapartida, o mínimo pode subestimar o valor. O script [`maximization_bias.py`](./scripts/maximization_bias.py) compara os três alvos num caso em que todas as ações têm valor verdadeiro nulo:
 
-![viés de maximização](./media/vies_maximizacao.png)
+![viés de maximização](./media/maximization_bias.png)
 
-Com 10 ações e erro de desvio 1, o $\max$ superestima em 1,5, o Double Q acerta em média e o mínimo de dois erra 0,05 para baixo.
+Com 10 ações e erro de desvio-padrão 1, o $\max$ superestima o valor em 1,5; o alvo do Double DQN não apresenta viés médio; o mínimo de dois estimadores subestima em 0,05.
 
-## Truque 2: atraso do ator e das redes-alvo
+## Atualização atrasada
 
-O gradiente do ator é o gradiente do crítico. Se o crítico ainda está errado, o ator sobe um morro que não existe, e a política piorada gera alvos piores para o crítico. Fujimoto et al. (2018, § 5.2) propõem atualizar o ator e as redes-alvo só a cada $d = 2$ atualizações dos críticos, para que o erro do crítico caia antes de ser usado.
+No RLtools, os críticos são atualizados a cada passo, e o ator e as redes-alvo a cada $d = 2$ passos (`ACTOR_TRAINING_INTERVAL`, `ACTOR_TARGET_UPDATE_INTERVAL` e `CRITIC_TARGET_UPDATE_INTERVAL` em `td3.h`). Nossa interpretação é a seguinte: como o gradiente do ator é calculado a partir do crítico, duas atualizações do crítico para cada atualização do ator fazem a política seguir uma estimativa de valor mais ajustada. O experimento testa essa interpretação.
 
-As redes-alvo seguem as redes treinadas por média de Polyak, com $\tau = 0{,}005$:
+As redes-alvo acompanham as redes treinadas por média de Polyak, o mesmo procedimento que Lapan (cap. 15) chama de *soft sync* no DDPG. Com $1 - \tau = 0{,}995$ (`POLYAK` no RLtools):
 
 $$\mathbf w_i^- \leftarrow \tau\, \mathbf w_i + (1 - \tau)\, \mathbf w_i^-, \qquad \theta^- \leftarrow \tau\, \theta + (1 - \tau)\, \theta^-$$
 
-## Truque 3: suavização da política-alvo
+## Suavização da política-alvo
 
-Uma política determinística aproveita qualquer pico estreito do crítico, mesmo que ele seja um erro de regressão. O TD3 calcula o alvo numa vizinhança da ação do ator-alvo (Fujimoto et al., 2018, § 5.3):
+O RLtools soma ruído truncado à ação do ator-alvo antes de calcular o alvo (`noisy_next_actions`):
 
 $$\tilde A_{t+1} = \text{clip}\left( \pi_{\theta^-}(S_{t+1}) + \text{clip}(\tilde\varepsilon, -c, c),\ -1,\ 1 \right), \qquad \tilde\varepsilon \sim \mathcal N(0, \tilde\sigma^2)$$
 
-com $\tilde\sigma = 0{,}2$ e $c = 0{,}5$. Em média sobre o ruído, o alvo passa a ser o valor esperado numa vizinhança da ação, a mesma intuição do Expected Sarsa (S&B § 6.6): trocar um valor pontual por uma média reduz a variância do alvo. Ações parecidas devem ter valores parecidos, e o alvo passa a impor isso.
+com $\tilde\sigma = 0{,}2$ e $c = 0{,}5$. Em esperança sobre o ruído, o alvo passa a ser o valor médio do crítico em uma vizinhança da ação do ator-alvo. Erros de $\hat q$ restritos a uma região pequena do espaço de ações têm, portanto, peso reduzido no alvo.
 
 # Pseudocódigo
 
 ```
-TD3
+TD3 (como no RLtools)
 
-Entradas: σ, σ̃, c, d, τ, γ, α, N
+Entradas: σ, σ̃, c, d, τ, γ, α, N, N_warmup
 Inicialize os críticos q̂(·,·,w_1), q̂(·,·,w_2) e o ator π_θ com pesos aleatórios
 Inicialize as redes-alvo: w_1⁻ ← w_1, w_2⁻ ← w_2, θ⁻ ← θ
 Inicialize a memória 𝒟 vazia
 Para cada episódio:
     Inicialize S_0
     Para t = 0, 1, 2, ... até S_t ser terminal ou o corte de tempo:
-        A_t ← clip(π_θ(S_t) + ε, −1, 1),  ε ~ 𝒩(0, σ²)
+        Se t < N_warmup: A_t ~ Uniforme(−1, 1)
+        Senão:           A_t ← clip(π_θ(S_t) + ε, −1, 1),  ε ~ 𝒩(0, σ²)
         Execute A_t; observe R_{t+1}, S_{t+1} e term_{t+1}
         Guarde (S_t, A_t, R_{t+1}, S_{t+1}, term_{t+1}) em 𝒟
         Sorteie N transições (S, A, R, S', term) de 𝒟
@@ -170,112 +171,102 @@ Para cada episódio:
             w_i⁻ ← τ w_i + (1 − τ) w_i⁻,   θ⁻ ← τ θ + (1 − τ) θ⁻
 ```
 
-No RLtools, os $N_{\text{warmup}} = 10\,000$ primeiros passos só enchem a memória, e o atraso vale também para as redes-alvo dos críticos (`CRITIC_TARGET_UPDATE_INTERVAL = 2`), como no código original do Fujimoto.
+O índice $t$ conta os passos de treino acumulados, e não os passos de cada episódio. Nos $N_{\text{warmup}} = 10\,000$ primeiros passos, as ações são amostradas de uma distribuição uniforme (comentário de `N_WARMUP_STEPS` em `rl/algorithms/td3/loop/core/config.h`).
 
 # Implementação
 
-## O ambiente
+## Ambiente
 
-O `BalancerEnv` ([`scripts/balancer/`](./scripts/balancer/)) é um ambiente Gymnasium com a dinâmica de um robô de autoequilíbrio comercial (Yahboom), integrada a 1 kHz, com motor DC, redução 1:30, encoders, uma IMU com filtro de Kalman e a haste de apoio. A observação $S_t \in \mathbb R^8$ é a do firmware, normalizada; a ação é o *duty* do PWM, igual nas duas rodas.
+O `BalancerEnv` ([`scripts/balancer/`](./scripts/balancer/)) é um ambiente Gymnasium que modela o robô de autoequilíbrio da Yahboom, integrado a 1 kHz. O modelo inclui o motor DC com redução 1:30, os encoders, a IMU com filtro de Kalman e a haste de apoio. A observação $S_t \in \mathbb R^8$ coincide com a do firmware, normalizada, e a ação é o ciclo de trabalho do PWM, comum às duas rodas.
 
-A recompensa é a da tarefa de equilíbrio, com o custo quadrático de um LQR e um bônus por estar em pé:
+A recompensa combina um custo quadrático, na forma do custo de um LQR, com um bônus pela permanência fora da haste:
 
 $$R_{t+1} = c\,[\text{fora da haste}] - \left( w_\theta \theta^2 + w_{\dot\theta} \dot\theta^2 + w_x x^2 + w_{\dot x} \dot x^2 \right) - C_a$$
 
-em que $C_a$ é o custo da ação:
+em que $C_a$ é o custo associado à ação:
 
 $$C_a = w_a A_t^2 + w_{\Delta a} (A_t - A_{t-1})^2 + w_{\Delta^2 a} (A_t - 2A_{t-1} + A_{t-2})^2$$
 
-Os pesos são $c = 1$, $w_\theta = 1$, $w_{\dot\theta} = 0{,}05$, $w_x = 0{,}5$, $w_{\dot x} = 0{,}1$, $w_a = 0{,}01$, $w_{\Delta a} = w_{\Delta^2 a} = 0{,}1$. Metade dos episódios começa na haste, e o bônus só vem depois de sair dela; os dois últimos termos de $C_a$ punem o tremor do PWM, que um agente sem eles aprende a usar. O episódio termina ($\text{term}_{t+1} = 1$) quando o robô volta à haste depois de ter saído, quando passa 200 ms sem sair dela, ou quando anda mais de 1 m.
+Os pesos são $c = 1$, $w_\theta = 1$, $w_{\dot\theta} = 0{,}05$, $w_x = 0{,}5$, $w_{\dot x} = 0{,}1$, $w_a = 0{,}01$ e $w_{\Delta a} = w_{\Delta^2 a} = 0{,}1$. Metade dos episódios começa com o robô na haste, e o bônus só é concedido depois que ele sai dela. Os dois últimos termos de $C_a$ penalizam oscilações de alta frequência no PWM. O episódio termina ($\text{term}_{t+1} = 1$) quando o robô retorna à haste depois de tê-la deixado, quando permanece nela por mais de 200 ms, ou quando se desloca mais de 1 m.
 
-## Do pseudocódigo ao RLtools
+## Correspondência com o RLtools
 
-O treino usa o TD3 do RLtools (Eschmann et al., 2024), uma biblioteca em C++ que roda o mesmo código no PC e num microcontrolador. Cada linha do pseudocódigo vira um parâmetro:
+O treinamento usa o TD3 do RLtools (pacote `rltools` 2.2.1), uma biblioteca de aprendizado por reforço profundo em C++, *header-only* e sem dependências, que executa o mesmo código em computadores e em microcontroladores (Eschmann et al., 2024, § 3). Os testes de inferência do artigo incluem o STM32H743 (Eschmann et al., 2024, Tabela 1 e Apêndice E), o mesmo microcontrolador que executa a política neste projeto. Cada símbolo do pseudocódigo corresponde a um parâmetro da biblioteca. Os valores são os padrões de `rl/algorithms/td3/td3.h`, exceto o tamanho do minilote e a arquitetura das redes:
 
 | Pseudocódigo | RLtools | Valor |
 |---|---|---|
 | $\gamma$ | `GAMMA` | 0,99 |
-| $N$ | `ACTOR_BATCH_SIZE`, `CRITIC_BATCH_SIZE` | 256 |
+| $N$ | `ACTOR_BATCH_SIZE`, `CRITIC_BATCH_SIZE` | 256 (padrão: 100) |
 | $d$ | `ACTOR_TRAINING_INTERVAL`, `*_TARGET_UPDATE_INTERVAL` | 2 |
-| $\tau$ | `1 - ACTOR_POLYAK`, `1 - CRITIC_POLYAK` | 0,005 |
+| $1 - \tau$ | `ACTOR_POLYAK`, `CRITIC_POLYAK` | 0,995 |
 | $\tilde\sigma$, $c$ | `TARGET_NEXT_ACTION_NOISE_STD`, `_CLIP` | 0,2 e 0,5 |
 | $\sigma$ | `EXPLORATION_NOISE` | 0,1 |
 | $\alpha$ | `OPTIMIZER_ALPHA` (Adam) | $10^{-3}$ |
-| $\pi_\theta$ | ator 8 → 32 → 32 → 1, `tanh` | cabe num Cortex-M7 |
-| $\hat q(\cdot, \cdot, \mathbf w_i)$ | crítico 9 → 64 → 64 → 1, ReLU | só existe no treino |
+| $N_{\text{warmup}}$ | `N_WARMUP_STEPS` | 10 000 |
+| $\pi_\theta$ | ator 8 → 32 → 32 → 1, `tanh` | executado no Cortex-M7 |
+| $\hat q(\cdot, \cdot, \mathbf w_i)$ | crítico 9 → 64 → 64 → 1, ReLU | usado apenas no treino |
 
-O RLtools não tem uma chave para desligar o Q duplo truncado. O truque inteiro mora numa linha de `rl/algorithms/td3/operations_generic.h`:
+O RLtools não oferece parâmetro para desativar o Q duplo truncado. Essa modificação corresponde a uma única linha de `rl/algorithms/td3/operations_generic.h` (função `target_action_values`):
 
 ```cpp
 T min_next_state_action_value = math::min(device.math, value_critic_1, value_critic_2);
 ```
 
-Para a ablação, [`td3.py`](./scripts/td3.py) copia os headers e troca essa linha por `= value_critic_1`. Os dois críticos continuam sendo treinados, e só o alvo muda. É um bom exercício de leitura: o truque que o artigo leva duas páginas para justificar ocupa uma linha de código.
+Para a ablação, o script [`td3.py`](./scripts/td3.py) copia os headers e substitui essa linha por `= value_critic_1`. Os dois críticos continuam sendo treinados; altera-se apenas o alvo.
 
-## O que quebra quando muda
+## Sensibilidade aos hiperparâmetros
 
-- $\sigma$ pequeno demais e o robô nunca sai da haste, porque nenhuma transição com o bônus chega à memória. Grande demais e o ruído derruba o robô que já está em pé.
-- Com $\tau$ grande, a rede-alvo acompanha o crítico de perto e o alvo deixa de ser estável, que é o motivo de existir uma rede-alvo.
-- Com $\gamma \to 1$, o horizonte cresce além do que importa para o equilíbrio, e a variância do alvo aumenta.
-- O ator é pequeno de propósito, porque roda no microcontrolador, a cada 5 ms. O crítico só existe no PC e pode ser maior.
+- Com $\sigma$ muito pequeno, nenhuma transição com o bônus entra na memória e o agente não sai da haste; com $\sigma$ muito grande, o ruído desestabiliza o robô já equilibrado.
+- Com $\tau$ grande, a rede-alvo acompanha de perto o crítico, e o alvo perde estabilidade.
+- Com $\gamma \to 1$, o horizonte efetivo excede a escala de tempo do equilíbrio, e a variância do alvo aumenta.
+- O ator tem dimensão reduzida porque é executado no microcontrolador a cada 5 ms; o crítico, usado apenas no treinamento, pode ser maior.
 
-# Experimento: cada truque importa?
+# Experimento: ablação das modificações
 
-A pergunta: **o que acontece com o aprendizado quando tiramos cada um dos três truques?** Pela formalização, a expectativa era que o DDPG, sem nenhum deles, aprendesse pior e com mais variação entre sementes, e que o Q duplo truncado fosse o truque com mais efeito sozinho, porque ataca o viés que os outros dois só amortecem.
+Perguntamos qual é o efeito de remover cada uma das três modificações do TD3. A partir da formalização, esperávamos que o DDPG, sem nenhuma delas, apresentasse desempenho inferior e maior variabilidade entre sementes, e que o Q duplo truncado fosse a modificação de maior efeito isolado, por ser a única que atua diretamente sobre o viés do $\max$.
 
-Cada variante treinou 150 mil passos com 5 sementes (0 a 4). A cada 5 mil passos, a política sem ruído foi avaliada em 20 episódios; no fim, em 100 episódios com as sementes 10000 a 10099, as mesmas do LQR e do controlador de fábrica. Comando: `python scripts/td3.py --ablacao` (26 min em 14 núcleos); os números estão em [`resultados/`](./resultados/).
+Cada variante foi treinada por 150 mil passos com 5 sementes (0 a 4). A cada 5 mil passos, avaliamos a política sem ruído em 20 episódios; ao final, em 100 episódios com as sementes 10000 a 10099, as mesmas usadas para o LQR e para o controlador de fábrica. O experimento é reproduzido com `python scripts/td3.py --ablation` (26 min em 14 núcleos), e os dados estão em [`resultados/`](./resultados/).
 
-![ablação](./media/ablacao.png)
+![ablação](./media/ablation.png)
 
 | Variante | Sucesso final (média e faixa) | Retorno final | Sucesso médio após 100 mil passos | Pior avaliação após 100 mil passos |
 |---|---|---|---|---|
 | TD3 | 0,92 (0,85 a 0,96) | 867 (767 a 927) | 0,90 | 0,65 |
 | sem Q duplo truncado | 0,77 (0,57 a 0,92) | 768 | 0,82 | 0,20 |
-| sem atraso | 0,86 (0,68 a 0,98) | 836 | 0,84 | 0,25 |
+| sem atualização atrasada | 0,86 (0,68 a 0,98) | 836 | 0,84 | 0,25 |
 | sem suavização | 0,79 (0,44 a 0,95) | 805 | 0,73 | 0,10 |
-| DDPG (sem os três) | 0,70 (0,27 a 0,96) | 740 | 0,72 | 0,05 |
+| DDPG (sem as três) | 0,70 (0,27 a 0,96) | 740 | 0,72 | 0,05 |
 | LQR (modelo linearizado) | 0,94 | 904 | | |
 | Yahboom (firmware de fábrica) | 0,84 | 637 | | |
 
-O TD3 completo termina com o maior sucesso médio, o maior retorno e, principalmente, a menor faixa entre sementes. Tirar qualquer truque abaixa a média e alarga a faixa, e tirar os três dá o pior resultado: uma das sementes do DDPG termina com sucesso 0,27. A última coluna mostra o mesmo efeito ao longo do tempo. Depois de 100 mil passos, o TD3 nunca caiu abaixo de 0,65 numa avaliação; as variantes sem um truque chegam a 0,10 ou 0,20, e o DDPG a 0,05. É o que a ideia central da aula prevê: cada truque corrige um jeito de o $\max$ aproximado enganar o agente, e o efeito visível é que um crítico errado deixa de desfazer o que o ator já aprendeu.
+O TD3 completo apresenta o maior sucesso médio, o maior retorno e a menor faixa entre sementes. A remoção de qualquer modificação reduz a média e amplia a faixa, e a remoção das três produz o pior resultado: uma das sementes do DDPG termina com sucesso de 0,27. A última coluna mostra o mesmo efeito ao longo do treinamento. Após 100 mil passos, a pior avaliação do TD3 foi 0,65; nas variantes com uma modificação removida, ela chegou a 0,10 e 0,20, e no DDPG a 0,05. O resultado é consistente com a formulação inicial: com as três modificações, os erros do crítico deixam de degradar a política já obtida.
 
-No começo da curva, a ordem se inverte. O DDPG chega a 0,7 de sucesso médio em 25 mil passos, antes do TD3 (30 mil). Uma explicação compatível com a formalização: sem atraso, o ator recebe o dobro de atualizações, e sem o mínimo o crítico é otimista, o que empurra o robô para fora da haste mais cedo. A variante sem suavização é a mais lenta (70 mil passos). A hipótese é que, com o alvo calculado num único ponto, o crítico demora mais a ficar liso o bastante para o gradiente do ator apontar na direção certa; o experimento não mede isso diretamente.
+Nos primeiros passos, observamos o comportamento oposto. O DDPG atinge sucesso médio de 0,7 com 25 mil passos, antes do TD3 (30 mil). Uma explicação compatível com a formalização é que, sem atraso, o ator recebe o dobro de atualizações e, sem o mínimo, o crítico é otimista. A variante sem suavização é a que demora mais para atingir esse nível (70 mil passos). Nossa hipótese é que, com o alvo calculado em um único ponto, o crítico demora mais para se tornar suave o suficiente para fornecer gradientes úteis ao ator; o experimento não mede essa grandeza diretamente.
 
-A expectativa de que o Q duplo truncado teria, sozinho, o maior efeito não se confirmou. Com 5 sementes, as três ablações individuais ficam com faixas que se sobrepõem, e o experimento não separa qual truque pesa mais. O que ele separa é o TD3 completo do DDPG, e a variabilidade entre sementes como o efeito mais visível. Por isso a figura mostra a faixa entre o mínimo e o máximo e não só a média.
+A hipótese de que o Q duplo truncado teria o maior efeito isolado não se confirmou. Com 5 sementes, as faixas das três ablações individuais se sobrepõem, e o experimento não permite ordenar as modificações por importância. Ele distingue o TD3 completo do DDPG e mostra a variabilidade entre sementes. Eschmann et al. (2024, Apêndice G) relatam que sementes atípicas afetam a média do retorno final mesmo com 100 sementes; por isso reportamos, além da média, a faixa entre o mínimo e o máximo.
 
-As duas linhas de base dão escala. O LQR, calculado a partir do modelo do robô, chega a 0,94 sem nenhum treino, um pouco acima do TD3. O controlador de fábrica cai mais (0,84) e tem retorno bem menor, porque seu PWM com zona morta é brusco e a recompensa pune isso. O TD3 aprendeu, só com transições, a fazer melhor que o firmware e quase tão bem quanto um controlador ótimo para o modelo linear.
+As linhas de base situam esses valores. O LQR, calculado a partir do modelo do robô, atinge sucesso de 0,94 sem treinamento, valor ligeiramente superior ao do TD3. O controlador de fábrica atinge 0,84 e um retorno menor, pois seu PWM com zona morta produz variações bruscas de comando, penalizadas pela recompensa. O TD3, treinado apenas com transições, supera o controlador de fábrica e se aproxima do LQR.
 
 # Limites
 
-O TD3 não tem garantia de convergência. Ele vive dentro da tríade mortal (S&B § 11.3), e os três truques reduzem a frequência das quedas sem eliminá-las: na figura, mesmo o TD3 completo oscila entre avaliações, e uma semente cai a 0,65 de sucesso 25 mil passos depois de ter chegado a 1,0. Na prática, a política que vai para o robô não é a última do treino. Ela é escolhida entre os *checkpoints* por uma avaliação com sementes separadas das de teste, uma etapa que o algoritmo não resolve.
+O TD3 não tem garantia de convergência (Sutton & Barto, § 9.5 e notas do cap. 9). As três modificações reduzem a frequência de degradações da política, mas não as eliminam: mesmo o TD3 completo oscila entre avaliações, e uma das sementes cai para sucesso de 0,65 25 mil passos depois de ter atingido 1,0. Por isso, a política embarcada é selecionada entre os *checkpoints* por uma avaliação com sementes distintas das de teste, etapa externa ao algoritmo.
 
-O método é sensível a hiperparâmetros e a sementes. Os valores aqui são os do artigo (Fujimoto et al., 2018, tabela 3), que foram ajustados para o MuJoCo; não fizemos busca para este ambiente. Com 5 sementes, as diferenças entre as três ablações individuais ficam dentro do ruído.
+O método é sensível a hiperparâmetros e a sementes. Usamos os valores padrão do RLtools, sem busca de hiperparâmetros para este ambiente. Com 5 sementes, as diferenças entre as três ablações individuais não são distinguíveis da variabilidade entre sementes.
 
-O custo em amostras é alto para um robô real. Cento e cinquenta mil passos são 12,5 minutos de interação a 200 Hz, a maior parte com o robô caindo. Por isso o treino é em simulação, com a física sorteada a cada episódio para que a política sobreviva às diferenças entre o modelo e o robô. Essa transferência é uma hipótese que só o robô testa.
+O custo em amostras inviabiliza o treinamento no robô físico: 150 mil passos correspondem a 12,5 minutos de interação a 200 Hz, em grande parte com episódios que terminam em queda. O treinamento é feito em simulação, com parâmetros físicos sorteados a cada episódio, e a transferência para o robô permanece uma hipótese a ser verificada experimentalmente.
 
-O LQR mostra o limite do outro lado: com um bom modelo linear, um controlador clássico chega ao mesmo lugar sem treino. O TD3 deve valer a pena quando o modelo é ruim ou não linear demais, ou quando o objetivo (aqui, levantar da haste sem trepidar) é mais fácil de escrever como recompensa do que como custo quadrático.
+Quando há um modelo linear adequado, um controlador clássico como o LQR atinge desempenho equivalente sem treinamento. Esperamos que o TD3 seja vantajoso quando o modelo é impreciso ou fortemente não linear, ou quando o objetivo é expresso com mais facilidade como recompensa do que como custo quadrático.
 
-A exploração é o ponto mais fraco que sobra. A política é determinística, e toda a exploração vem de um ruído gaussiano de desvio fixo, escolhido à mão. O passo seguinte é o SAC (Haarnoja et al., 2018), que aprende uma política estocástica e soma a entropia ao retorno, de modo que a quantidade de exploração passa a ser parte do problema de otimização. O SAC, por sua vez, adota o Q duplo truncado do TD3.
+A exploração é a principal limitação remanescente. A política é determinística, e a exploração depende de um ruído gaussiano de desvio fixo, escolhido manualmente. O SAC (Lapan, cap. 16) trata essa questão: a política passa a ser estocástica, $\pi_\theta(\cdot \mid s)$, e a recompensa recebe um bônus proporcional à entropia da política, de modo que o grau de exploração passa a fazer parte do problema de otimização. O SAC também utiliza o mínimo de dois críticos.
 
 # Referências
 
-- **Sutton, R. S.; Barto, A. G.** _Reinforcement Learning: An Introduction_. 2. ed. MIT Press, 2018. § 3.4 (tarefas episódicas), § 5.5 (off-policy), § 6.5 (Q-learning), § 6.6 (Expected Sarsa), § 6.7 (viés de maximização e Double Q-learning), § 9.3 (semigradiente e a notação $U_t$), § 10.1 (controle com semigradiente), § 11.3 (tríade mortal), § 13.2 (teorema do gradiente de política), § 13.7 (ações contínuas), § 16.5 (DQN).
-- **Lapan, M.** _Deep Reinforcement Learning Hands-On_. 3. ed. Packt, 2024. Cap. 6 (DQN), cap. 8 (Double DQN), cap. 15 (_Continuous Action Space_, seções _Deep deterministic policy gradients_ e _Exploration_).
-- **Fujimoto, S.; van Hoof, H.; Meger, D.** Addressing Function Approximation Error in Actor-Critic Methods. _ICML_, 2018. § 4 (viés no ator-crítico e Q duplo truncado), § 5.2 (atraso), § 5.3 (suavização), tabela 3 (hiperparâmetros). É a fonte principal do TD3.
-- **Lillicrap, T. P. et al.** Continuous Control with Deep Reinforcement Learning. _ICLR_, 2016. O DDPG.
-- **Silver, D. et al.** Deterministic Policy Gradient Algorithms. _ICML_, 2014. O teorema do gradiente determinístico.
-- **van Hasselt, H.** Double Q-learning. _NeurIPS_, 2010.
-- **Haarnoja, T. et al.** Soft Actor-Critic: Off-Policy Maximum Entropy Deep Reinforcement Learning with a Stochastic Actor. _ICML_, 2018.
-- **Eschmann, J.; Albani, D.; Loianno, G.** RLtools: A Fast, Portable Deep Reinforcement Learning Library for Continuous Control. _JMLR_ 25, 2024. Biblioteca usada no treino (pacote `rltools` 2.2.1).
+- **Sutton, R. S.; Barto, A. G.** _Reinforcement Learning: An Introduction_. 2. ed., versão em preparação (2015), o PDF usado neste material. § 3.3 (retornos e tarefas episódicas), § 5.5 (predição off-policy e *importance sampling*), § 6.5 (Q-learning), § 9.2 (métodos de gradiente e alvos com *bootstrapping*), § 9.4 (controle com aproximação de funções; ações contínuas como problema em aberto), § 9.5 (*bootstrapping* com aproximação), notas bibliográficas do cap. 9 (divergência do Q-learning com aproximação), § 11.1 (ator-crítico).
+- **Lapan, M.** _Deep Reinforcement Learning Hands-On_. 3. ed. Packt, 2024. Cap. 6 (DQN, *replay buffer* e rede-alvo), cap. 8 (superestimação de $Q$ e Double DQN), cap. 15 (_Continuous Action Space_: DDPG, gradiente determinístico, exploração gaussiana e por processo de Ornstein-Uhlenbeck, *soft sync* das redes-alvo), cap. 16 (_Trust Regions_, seção SAC: entropia e *clipped double-Q*).
+- **Eschmann, J.; Albani, D.; Loianno, G.** RLtools: A Fast, Portable Deep Reinforcement Learning Library for Continuous Control. _Journal of Machine Learning Research_, v. 25, p. 1-19, 2024. arXiv:2306.03530. § 3 (arquitetura e algoritmos implementados, entre eles o TD3), Tabela 1 e Apêndice E (inferência em microcontroladores, incluindo o STM32H743), Apêndice G (variabilidade entre sementes e média interquantil).
+- **RLtools**, pacote `rltools` 2.2.1. Implementação do TD3 usada no treino e fonte das três modificações: `rl/algorithms/td3/td3.h` (hiperparâmetros padrão), `rl/algorithms/td3/operations_generic.h` (`target_action_values`, `noisy_next_actions`, `train_actor`, atualização de Polyak), `rl/algorithms/td3/loop/core/` (intervalos de treino e aquecimento), `nn/layers/td3_sampling/` (ruído de exploração).
 - O `BalancerEnv` e os controladores LQR e Yahboom vêm do projeto de mestrado do autor (repositório `embedded-rl`), reaproveitados sem alteração em `scripts/balancer/`.
-
-## Divergências entre as fontes
-
-- **Exploração.** O DDPG original e o Lapan (cap. 15) usam um processo de Ornstein-Uhlenbeck. O TD3 usa ruído gaussiano independente, e Fujimoto et al. (2018) relatam que o OU não traz vantagem. Seguimos o TD3.
-- **Q duplo.** O Double Q-learning do Sutton & Barto (§ 6.7) e o Double DQN do Lapan (cap. 8) escolhem a ação com uma estimativa e avaliam com a outra. O TD3 usa o mínimo das duas na mesma ação. São correções diferentes para o mesmo viés.
-- **Polyak.** No artigo, $\tau$ é o peso da rede treinada; no RLtools, `POLYAK` é o peso da rede-alvo, ou seja, $1 - \tau$.
-- **Capítulo do Lapan.** O cardápio da avaliação cita o cap. 16 do Lapan para DDPG e TD3. Na 3ª edição (2024), o DDPG está no cap. 15, e o TD3 não aparece no livro; por isso a fonte do TD3 é o artigo.
 
 ## Uso de IA
 
-Claude Code (Anthropic) ajudou a estruturar o texto, escrever os scripts e revisar a escrita.
+Claude Code (Anthropic) ajudou a estruturar o texto, escrever e revisar a escrita.
